@@ -1595,6 +1595,77 @@
       text-transform: none;
       letter-spacing: 0.01em;
     }
+
+    .gcal-error-banner {
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+      color: var(--error);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .gcal-help-box {
+      background: var(--surface-high);
+      border: 1px solid var(--outline-variant);
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--on-surface-variant);
+    }
+
+    .gcal-help-box summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--on-surface);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 28px;
+    }
+
+    .gcal-help-box summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .gcal-help-steps {
+      margin: 10px 0 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .gcal-help-link {
+      color: var(--primary);
+      text-decoration: underline;
+      font-weight: 600;
+      word-break: break-word;
+    }
+
+    .ics-del-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      border: none;
+      background: transparent;
+      color: var(--on-surface-variant);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+
+    .ics-del-btn:hover {
+      background: rgba(248, 113, 113, 0.14);
+      color: var(--error);
+    }
   </style>
 </head>
 <body>
@@ -1806,7 +1877,7 @@
   <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
 
   <!-- Hidden ICS file input -->
-  <input id="ics-file-input" type="file" accept=".ics,text/calendar" class="hidden" />
+  <input id="ics-file-input" type="file" accept=".ics,text/calendar" multiple class="hidden" />
 
   <!-- Snackbar -->
   <div id="snackbar" role="status" aria-live="polite"></div>
@@ -2024,6 +2095,7 @@
 
     // ==================== PERSISTENCE (LocalStorage + Cloud Firestore Sync) ====================
     const PREFS_KEY = "daymark_web_prefs_v1";
+    const ICS_STORAGE_KEY = "daymark_web_ics_v1";
     const LOCAL_OFFLINE_UID = "local_offline_user";
 
     function eventsStorageKey(uid) {
@@ -2082,6 +2154,66 @@
       }
     }
 
+    function loadSavedIcs() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(ICS_STORAGE_KEY) || "null");
+        if (!raw || !Array.isArray(raw.calendars) || !Array.isArray(raw.events)) {
+          return { calendars: [], events: [] };
+        }
+        const calendars = raw.calendars.filter(c => c && c.id && c.isIcs);
+        const validIds = new Set(calendars.map(c => c.id));
+        const events = [];
+        for (const ev of raw.events) {
+          if (!ev || !validIds.has(ev.calendarId)) continue;
+          const startDate = fromIso(ev.startIso || ev.startDate?.iso);
+          if (!startDate) continue;
+          const endRaw = fromIso(ev.endIso || ev.endDate?.iso) || startDate;
+          const endDate = compareDates(endRaw, startDate) < 0 ? startDate : endRaw;
+          events.push({
+            ...ev,
+            startDate,
+            endDate,
+            recurrence: normalizeRecurrence(ev.recurrence),
+            source: "GOOGLE_CALENDAR"
+          });
+        }
+        return { calendars, events };
+      } catch {
+        return { calendars: [], events: [] };
+      }
+    }
+
+    function saveSavedIcs() {
+      try {
+        const calendars = state.googleCalendars.filter(c => c.isIcs);
+        const icsIds = new Set(calendars.map(c => c.id));
+        const events = state.googleEvents
+          .filter(e => e.calendarId && icsIds.has(e.calendarId))
+          .map(e => ({
+            id: e.id,
+            title: e.title,
+            startIso: e.startDate.iso,
+            endIso: e.endDate.iso,
+            notes: e.notes || "",
+            colorKey: e.colorKey || "SKY",
+            category: e.category || "",
+            recurrence: e.recurrence || "NONE",
+            syncState: "SYNCED",
+            allDay: Boolean(e.allDay),
+            timeLabel: e.timeLabel || "All day",
+            location: e.location || "",
+            calendarId: e.calendarId,
+            calendarName: e.calendarName || "",
+            calendarAccount: e.calendarAccount || "Imported (.ics)",
+            customColorHex: e.customColorHex || "#38BDF8",
+            htmlLink: null
+          }));
+        localStorage.setItem(ICS_STORAGE_KEY, JSON.stringify({ calendars, events }));
+      } catch (e) {
+        console.warn("Could not persist imported .ics calendars:", e);
+      }
+    }
+
     // ==================== APPLICATION STATE ====================
     const TODAY = todayDate();
     const state = {
@@ -2097,6 +2229,8 @@
       googleAccessToken: null,
       hasGoogleCalendarConnected: false,
       isLoadingGoogle: false,
+      googleCalError: "",
+      googleCalHelpOpen: false,
       syncStatus: { type: "SYNCED", count: 0, message: "" },
       search: {
         isOpen: false,
@@ -2233,7 +2367,12 @@
       }
 
       for (const item of visibleGoogle) {
-        indexItemDays(item, expandRange(item.startDate, item.endDate));
+        if (item.recurrence && item.recurrence !== "NONE") {
+          const occurrences = expandRecurringOccurrences(item, minYear, maxYear);
+          for (const occ of occurrences) indexItemDays(item, occ);
+        } else {
+          indexItemDays(item, expandRange(item.startDate, item.endDate));
+        }
       }
 
       // Sort & dedupe per date
@@ -2808,32 +2947,62 @@
     }
 
     // ==================== GOOGLE CALENDAR API & ICS INTEGRATION ====================
+    const GCAL_AUDIENCE_URL = `https://console.cloud.google.com/auth/audience?project=${FIREBASE_CONFIG.projectId}`;
+    const GCAL_API_ENABLE_URL = `https://console.cloud.google.com/apis/library/calendar-json.googleapis.com?project=${FIREBASE_CONFIG.projectId}`;
+    const GCAL_EXPORT_URL = "https://calendar.google.com/calendar/u/0/r/settings/export";
+
+    const ICS_COLOR_PALETTE = ["#38BDF8", "#34D399", "#A78BFA", "#FBBF24", "#FB7185", "#6C8CFF"];
+
+    function hydrateSavedIcsCalendars() {
+      const saved = loadSavedIcs();
+      const remoteCals = state.googleCalendars.filter(c => !c.isIcs);
+      const remoteEvents = state.googleEvents.filter(e => !e.calendarId || !e.calendarId.startsWith("ics_"));
+      state.googleCalendars = [...remoteCals, ...saved.calendars];
+      state.googleEvents = [...remoteEvents, ...saved.events];
+      state.hasGoogleCalendarConnected = state.googleCalendars.length > 0 || Boolean(state.googleAccessToken);
+    }
+
     async function connectGoogleCalendar() {
+      state.googleCalError = "";
       if (!firebaseAuth) {
-        showSnackbar("Sign in with Google on an authorized web host, or import an .ics calendar file.");
-        return;
+        state.googleCalError = "Live Google Calendar OAuth requires an authorized web host. You can import a Google Calendar .ics file below right away.";
+        state.googleCalHelpOpen = true;
+        showSnackbar("Import a Google Calendar .ics file in Settings, or host on an authorized domain.");
+        return false;
       }
       try {
         const provider = new GoogleAuthProvider();
         provider.addScope("https://www.googleapis.com/auth/calendar.readonly");
+        if (state.user?.email) {
+          provider.setCustomParameters({ login_hint: state.user.email });
+        }
         const result = firebaseAuth.currentUser
           ? await reauthenticateWithPopup(firebaseAuth.currentUser, provider)
           : await signInWithPopup(firebaseAuth, provider);
         const credential = GoogleAuthProvider.credentialFromResult(result);
         const token = credential?.accessToken;
         if (!token) {
+          state.googleCalError = "Could not obtain a Google Calendar access token. Check the setup steps below or import an .ics file.";
+          state.googleCalHelpOpen = true;
           showSnackbar("Could not obtain Google Calendar access token.");
-          return;
+          return false;
         }
         state.googleAccessToken = token;
         state.hasGoogleCalendarConnected = true;
+        state.googleCalError = "";
         showSnackbar("Google Calendar connected — loading events…");
         await refreshGoogleCalendarEvents();
+        return true;
       } catch (err) {
         console.warn("Google Calendar connect error:", err);
-        if (err?.code !== "auth/popup-closed-by-user") {
-          showSnackbar(err?.message || "Could not connect Google Calendar. You can also import an .ics file in Settings.");
+        state.googleCalHelpOpen = true;
+        if (err?.code === "auth/popup-closed-by-user" || err?.code === "auth/cancelled-popup-request") {
+          state.googleCalError = "Popup closed before completing Google Calendar access. If Google showed \"Access blocked\", follow the 2-step Test User setup below or import an .ics file.";
+        } else {
+          state.googleCalError = err?.message || "Could not connect Google Calendar. Follow the setup steps below or import an .ics file.";
         }
+        showSnackbar("Google Calendar not connected — see setup steps or import .ics in Settings.");
+        return false;
       }
     }
 
@@ -2847,11 +3016,24 @@
         if (!listRes.ok) {
           if (listRes.status === 401) {
             state.googleAccessToken = null;
-            state.hasGoogleCalendarConnected = false;
+            state.hasGoogleCalendarConnected = state.googleCalendars.some(c => c.isIcs);
+            state.googleCalError = "Google Calendar session expired — click Connect Google Calendar again.";
             showSnackbar("Google Calendar session expired — tap Connect again.");
+          } else if (listRes.status === 403) {
+            let reason = "";
+            try {
+              const errJson = await listRes.json();
+              reason = errJson?.error?.errors?.[0]?.reason || errJson?.error?.message || "";
+            } catch { /* ignore */ }
+            state.googleCalHelpOpen = true;
+            state.googleCalError = reason.includes("accessNotConfigured") || reason.toLowerCase().includes("not been used")
+              ? "Google Calendar API is not enabled yet on this Google Cloud project. Enable it using Step 2 below, then click Refresh."
+              : `Google Calendar returned 403 Forbidden${reason ? ` (${reason})` : ""}. Check Step 2 below or import an .ics file.`;
+            showSnackbar("Enable Google Calendar API in Google Cloud Console (see Settings).");
           }
           return;
         }
+        state.googleCalError = "";
         const listData = await listRes.json();
         const remoteCals = (listData.items || []).map(c => ({
           id: `gcal_${c.id}`,
@@ -2930,6 +3112,7 @@
         }));
 
         state.googleEvents = [...fetchedEvents, ...icsEvents];
+        state.hasGoogleCalendarConnected = state.googleCalendars.length > 0 || Boolean(state.googleAccessToken);
         rebuildCalendarIndex();
         renderCurrentView();
         if (state.search.isOpen) renderSearchOverlay();
@@ -2938,102 +3121,183 @@
       }
     }
 
+    function unescapeIcsText(raw) {
+      return String(raw || "")
+        .replace(/\\n/gi, "\n")
+        .replace(/\\,/g, ",")
+        .replace(/\\;/g, ";")
+        .replace(/\\\\/g, "\\");
+    }
+
+    function parseIcsRecurrence(rruleVal) {
+      const upper = String(rruleVal || "").toUpperCase();
+      if (upper.includes("FREQ=YEARLY")) return "YEARLY";
+      if (upper.includes("FREQ=MONTHLY")) return "MONTHLY";
+      return "NONE";
+    }
+
     function importIcsFile(file) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const text = String(reader.result || "");
-        const unfolded = text.replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "");
-        const lines = unfolded.split(/\r?\n/);
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result || "");
+          const unfolded = text.replace(/\r\n[ \t]/g, "").replace(/\n[ \t]/g, "");
+          const lines = unfolded.split(/\r?\n/);
 
-        const calNameLine = lines.find(l => l.startsWith("X-WR-CALNAME:"));
-        const calName = (calNameLine ? calNameLine.slice("X-WR-CALNAME:".length).trim() : file.name.replace(/\.ics$/i, "")) || "Imported Calendar";
-        const calId = `ics_${Date.now().toString(36)}`;
+          const calNameLine = lines.find(l => l.startsWith("X-WR-CALNAME:"));
+          const calName = unescapeIcsText(
+            calNameLine ? calNameLine.slice("X-WR-CALNAME:".length).trim() : file.name.replace(/\.ics$/i, "")
+          ) || "Imported Calendar";
+          const calId = `ics_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          const existingIcsCount = state.googleCalendars.filter(c => c.isIcs).length;
+          const colorHex = ICS_COLOR_PALETTE[existingIcsCount % ICS_COLOR_PALETTE.length];
 
-        const parsedEvents = [];
-        let cur = null;
-        for (const line of lines) {
-          if (line === "BEGIN:VEVENT") {
-            cur = {};
-          } else if (line === "END:VEVENT" && cur) {
-            if (cur.start) {
-              const end = cur.end && compareDates(cur.end, cur.start) >= 0 ? cur.end : cur.start;
-              parsedEvents.push({
-                id: `${calId}_${cur.uid || parsedEvents.length}`,
-                title: cur.summary || "(No title)",
-                startDate: cur.start,
-                endDate: end,
-                notes: (cur.description || "").replace(/\\n/g, "\n").replace(/\\,/g, ","),
-                source: "GOOGLE_CALENDAR",
-                colorKey: "SKY",
-                category: calName,
-                recurrence: "NONE",
-                syncState: "SYNCED",
-                allDay: cur.allDay,
-                timeLabel: cur.timeLabel || "All day",
-                location: (cur.location || "").replace(/\\,/g, ","),
-                calendarId: calId,
-                calendarName: calName,
-                calendarAccount: "Imported (.ics)",
-                customColorHex: "#38BDF8",
-                htmlLink: null
-              });
-            }
-            cur = null;
-          } else if (cur) {
-            const colonIdx = line.indexOf(":");
-            if (colonIdx < 0) continue;
-            const prop = line.slice(0, colonIdx);
-            const val = line.slice(colonIdx + 1).trim();
-            if (prop === "UID") cur.uid = val;
-            else if (prop === "SUMMARY") cur.summary = val.replace(/\\,/g, ",");
-            else if (prop === "DESCRIPTION") cur.description = val;
-            else if (prop === "LOCATION") cur.location = val;
-            else if (prop.startsWith("DTSTART")) {
-              const p = parseIcsDateVal(val);
-              if (p) { cur.start = p.date; cur.allDay = p.allDay; cur.timeLabel = p.timeLabel; }
-            } else if (prop.startsWith("DTEND")) {
-              const p = parseIcsDateVal(val);
-              if (p) {
-                cur.end = p.allDay && cur.start && compareDates(p.date, cur.start) > 0
-                  ? plusDays(p.date, -1)
-                  : p.date;
+          const parsedEvents = [];
+          let cur = null;
+          for (const line of lines) {
+            if (line === "BEGIN:VEVENT") {
+              cur = {};
+            } else if (line === "END:VEVENT" && cur) {
+              if (cur.start && cur.status !== "CANCELLED") {
+                const end = cur.end && compareDates(cur.end, cur.start) >= 0 ? cur.end : cur.start;
+                let timeLabel = cur.timeLabel || "All day";
+                if (!cur.allDay && cur.startTimeLabel && cur.endTimeLabel && cur.startTimeLabel !== cur.endTimeLabel) {
+                  timeLabel = `${cur.startTimeLabel} – ${cur.endTimeLabel}`;
+                }
+                parsedEvents.push({
+                  id: `${calId}_${cur.uid || parsedEvents.length}`,
+                  title: cur.summary || "(No title)",
+                  startDate: cur.start,
+                  endDate: end,
+                  notes: unescapeIcsText(cur.description || ""),
+                  source: "GOOGLE_CALENDAR",
+                  colorKey: "SKY",
+                  category: calName,
+                  recurrence: cur.recurrence || "NONE",
+                  syncState: "SYNCED",
+                  allDay: Boolean(cur.allDay),
+                  timeLabel,
+                  location: unescapeIcsText(cur.location || ""),
+                  calendarId: calId,
+                  calendarName: calName,
+                  calendarAccount: "Imported (.ics)",
+                  customColorHex: colorHex,
+                  htmlLink: null
+                });
+              }
+              cur = null;
+            } else if (cur) {
+              const colonIdx = line.indexOf(":");
+              if (colonIdx < 0) continue;
+              const prop = line.slice(0, colonIdx);
+              const val = line.slice(colonIdx + 1).trim();
+              if (prop === "UID") cur.uid = val;
+              else if (prop === "STATUS") cur.status = val.toUpperCase();
+              else if (prop === "SUMMARY" || prop.startsWith("SUMMARY;")) cur.summary = unescapeIcsText(val);
+              else if (prop === "DESCRIPTION" || prop.startsWith("DESCRIPTION;")) cur.description = val;
+              else if (prop === "LOCATION" || prop.startsWith("LOCATION;")) cur.location = val;
+              else if (prop === "RRULE") cur.recurrence = parseIcsRecurrence(val);
+              else if (prop.startsWith("DTSTART")) {
+                const p = parseIcsDateVal(val);
+                if (p) {
+                  cur.start = p.date;
+                  cur.allDay = p.allDay;
+                  cur.timeLabel = p.timeLabel;
+                  cur.startTimeLabel = p.allDay ? null : p.timeLabel;
+                }
+              } else if (prop.startsWith("DTEND")) {
+                const p = parseIcsDateVal(val);
+                if (p) {
+                  cur.end = p.allDay && cur.start && compareDates(p.date, cur.start) > 0
+                    ? plusDays(p.date, -1)
+                    : p.date;
+                  cur.endTimeLabel = p.allDay ? null : p.timeLabel;
+                }
               }
             }
           }
-        }
 
-        if (parsedEvents.length === 0) {
-          showSnackbar("No events found in this .ics file.");
-          return;
-        }
+          if (parsedEvents.length === 0) {
+            resolve({ imported: 0, calName });
+            return;
+          }
 
-        state.googleCalendars.push({
-          id: calId,
-          displayName: calName,
-          accountName: "Imported (.ics)",
-          colorHex: "#38BDF8",
-          isVisibleByDefault: true,
-          isIcs: true
-        });
-        state.googleEvents.push(...parsedEvents);
-        state.hasGoogleCalendarConnected = true;
-        rebuildCalendarIndex();
-        renderCurrentView();
-        showSnackbar(`Imported ${parsedEvents.length} event(s) from ${calName}`);
-      };
-      reader.readAsText(file);
+          state.googleCalendars.push({
+            id: calId,
+            displayName: calName,
+            accountName: "Imported (.ics)",
+            colorHex,
+            isVisibleByDefault: true,
+            isIcs: true
+          });
+          state.googleEvents.push(...parsedEvents);
+          state.hasGoogleCalendarConnected = true;
+          saveSavedIcs();
+          rebuildCalendarIndex();
+          renderCurrentView();
+          if (state.search.isOpen) renderSearchOverlay();
+          resolve({ imported: parsedEvents.length, calName });
+        };
+        reader.onerror = () => resolve({ imported: 0, calName: file.name });
+        reader.readAsText(file);
+      });
+    }
+
+    async function importIcsFiles(fileList) {
+      const files = Array.from(fileList || []);
+      if (files.length === 0) return;
+      let totalEvents = 0;
+      let importedCals = 0;
+      let lastName = "";
+      for (const file of files) {
+        const res = await importIcsFile(file);
+        if (res.imported > 0) {
+          totalEvents += res.imported;
+          importedCals += 1;
+          lastName = res.calName;
+        }
+      }
+      if (totalEvents === 0) {
+        showSnackbar("No events found in the selected .ics file(s).");
+      } else if (importedCals === 1) {
+        showSnackbar(`Imported ${totalEvents} event(s) from ${lastName} (saved locally)`);
+      } else {
+        showSnackbar(`Imported ${totalEvents} events across ${importedCals} calendars (saved locally)`);
+      }
+    }
+
+    function removeIcsCalendar(calId) {
+      state.googleCalendars = state.googleCalendars.filter(c => c.id !== calId);
+      state.googleEvents = state.googleEvents.filter(e => e.calendarId !== calId);
+      state.prefs.hiddenCalendarIds = state.prefs.hiddenCalendarIds.filter(id => id !== calId);
+      state.prefs.shownCalendarIds = state.prefs.shownCalendarIds.filter(id => id !== calId);
+      state.hasGoogleCalendarConnected = state.googleCalendars.length > 0 || Boolean(state.googleAccessToken);
+      savePrefs(state.prefs);
+      saveSavedIcs();
+      rebuildCalendarIndex();
+      renderCurrentView();
+      if (state.search.isOpen) renderSearchOverlay();
+      showSnackbar("Imported calendar removed");
     }
 
     function parseIcsDateVal(val) {
-      const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2}))?/.exec(val);
+      const m = /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?/.exec(val);
       if (!m) return null;
-      const date = makeDate(Number(m[1]), Number(m[2]), Number(m[3]));
-      if (!m[4]) return { date, allDay: true, timeLabel: "All day" };
-      const hr = Number(m[4]);
-      const min = Number(m[5]);
+      const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+      if (!m[4]) return { date: makeDate(y, mo, d), allDay: true, timeLabel: "All day" };
+      const hr = Number(m[4]), min = Number(m[5]), sec = Number(m[6] || 0);
+      if (m[7] === "Z") {
+        const dt = new Date(Date.UTC(y, mo - 1, d, hr, min, sec));
+        const localDate = makeDate(dt.getFullYear(), dt.getMonth() + 1, dt.getDate());
+        const lHr = dt.getHours();
+        const lMin = dt.getMinutes();
+        const ampm = lHr >= 12 ? "PM" : "AM";
+        const hr12 = lHr % 12 === 0 ? 12 : lHr % 12;
+        return { date: localDate, allDay: false, timeLabel: `${hr12}:${pad2(lMin)} ${ampm}` };
+      }
       const ampm = hr >= 12 ? "PM" : "AM";
       const hr12 = hr % 12 === 0 ? 12 : hr % 12;
-      return { date, allDay: false, timeLabel: `${hr12}:${pad2(min)} ${ampm}` };
+      return { date: makeDate(y, mo, d), allDay: false, timeLabel: `${hr12}:${pad2(min)} ${ampm}` };
     }
 
     // ==================== THEME ====================
@@ -4035,7 +4299,7 @@
       openModal(dialog);
     }
 
-    function openSettingsModal() {
+    function openSettingsModal(focusGcal = false) {
       const dialog = document.createElement("div");
       dialog.className = "sheet-dialog";
 
@@ -4102,12 +4366,12 @@
           </div>
 
           <!-- Google Calendar Card -->
-          <div class="card-box">
+          <div class="card-box" id="set-gcal-card">
             <div class="card-row">
               <div>
                 <div style="font-weight:600;font-size:15px;">Google Calendar</div>
                 <div style="font-size:12px;color:var(--on-surface-variant);">
-                  ${state.hasGoogleCalendarConnected
+                  ${state.googleCalendars.length > 0
                     ? `${state.enabledCalendarIds.size}/${state.googleCalendars.length} active • ${visGoogleCount} events`
                     : "Not connected"}
                 </div>
@@ -4119,12 +4383,37 @@
               ` : ""}
             </div>
 
+            ${state.googleCalError ? `<div class="gcal-error-banner" role="alert">${esc(state.googleCalError)}</div>` : ""}
+
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               ${!state.googleAccessToken ? `
                 <button id="set-connect-gcal" type="button" class="btn-primary" style="flex:1;min-height:44px;border-radius:12px;font-size:14px;">Connect Google Calendar</button>
               ` : ""}
-              <button id="set-import-ics" type="button" class="btn-outlined" style="flex:1;min-height:44px;border-radius:12px;font-size:13px;">Import .ics file</button>
+              <button id="set-import-ics" type="button" class="btn-outlined" style="flex:1;min-height:44px;border-radius:12px;font-size:13px;">Import .ics file(s)</button>
             </div>
+
+            ${!state.googleAccessToken ? `
+              <details id="set-gcal-help" class="gcal-help-box" ${state.googleCalHelpOpen ? "open" : ""}>
+                <summary>
+                  <span>Seeing &ldquo;Access blocked: not verified&rdquo;?</span>
+                  <span style="color:var(--primary);font-size:11px;">Fix in 2 steps</span>
+                </summary>
+                <ol class="gcal-help-steps">
+                  <li>
+                    Add your Google email${state.user?.email ? ` (<strong>${esc(state.user.email)}</strong>)` : ""} under <strong>Test users</strong> in Google Cloud Console:
+                    <a class="gcal-help-link" href="${GCAL_AUDIENCE_URL}" target="_blank" rel="noopener noreferrer">Open Audience &rarr; Test users</a>
+                  </li>
+                  <li>
+                    Ensure the <strong>Google Calendar API</strong> is enabled on the project:
+                    <a class="gcal-help-link" href="${GCAL_API_ENABLE_URL}" target="_blank" rel="noopener noreferrer">Enable Google Calendar API</a>
+                  </li>
+                  <li>
+                    <strong>No-verification alternative:</strong> Export your calendars from
+                    <a class="gcal-help-link" href="${GCAL_EXPORT_URL}" target="_blank" rel="noopener noreferrer">Google Calendar Export</a>, unzip, and tap <strong>Import .ics file(s)</strong> above (saved locally across reloads).
+                  </li>
+                </ol>
+              </details>
+            ` : ""}
 
             <div id="set-gcal-list" style="display:flex;flex-direction:column;gap:10px;"></div>
           </div>
@@ -4221,14 +4510,21 @@
               const row = document.createElement("div");
               row.className = "card-row";
               row.innerHTML = `
-                <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;">
                   <span style="width:12px;height:12px;border-radius:50%;background:${esc(cal.colorHex || "var(--primary)")};flex-shrink:0;"></span>
                   <span style="font-size:14px;color:${enabled ? "var(--on-surface)" : "var(--on-surface-variant)"};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(cal.displayName)}</span>
                 </div>
-                <label class="switch">
-                  <input type="checkbox" ${enabled ? "checked" : ""} />
-                  <span class="switch-slider"></span>
-                </label>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                  ${cal.isIcs ? `
+                    <button type="button" class="ics-del-btn" data-remove-ics="${esc(cal.id)}" title="Remove imported calendar" aria-label="Remove ${esc(cal.displayName)}">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                    </button>
+                  ` : ""}
+                  <label class="switch">
+                    <input type="checkbox" ${enabled ? "checked" : ""} />
+                    <span class="switch-slider"></span>
+                  </label>
+                </div>
               `;
               row.querySelector("input").addEventListener("change", (e) => {
                 if (e.target.checked) {
@@ -4241,6 +4537,10 @@
                 savePrefs(state.prefs);
                 rebuildCalendarIndex();
                 renderCurrentView();
+                renderSettings();
+              });
+              row.querySelector("[data-remove-ics]")?.addEventListener("click", () => {
+                removeIcsCalendar(cal.id);
                 renderSettings();
               });
               gcalList.appendChild(row);
@@ -4302,22 +4602,25 @@
           closeModal();
           await handleGoogleSignIn();
         });
+        dialog.querySelector("#set-gcal-help")?.addEventListener("toggle", (e) => {
+          state.googleCalHelpOpen = e.target.open;
+        });
         dialog.querySelector("#set-connect-gcal")?.addEventListener("click", async () => {
           await connectGoogleCalendar();
           renderSettings();
         });
         dialog.querySelector("#set-refresh-gcal")?.addEventListener("click", async () => {
           await refreshGoogleCalendarEvents();
-          showSnackbar("Google Calendar refreshed");
+          if (!state.googleCalError) showSnackbar("Google Calendar refreshed");
           renderSettings();
         });
         dialog.querySelector("#set-import-ics")?.addEventListener("click", () => {
           const inp = document.getElementById("ics-file-input");
           inp.value = "";
-          inp.onchange = () => {
-            if (inp.files && inp.files[0]) {
-              importIcsFile(inp.files[0]);
-              setTimeout(renderSettings, 250);
+          inp.onchange = async () => {
+            if (inp.files && inp.files.length > 0) {
+              await importIcsFiles(inp.files);
+              renderSettings();
             }
           };
           inp.click();
@@ -4326,12 +4629,18 @@
 
       renderSettings();
       openModal(dialog);
+      if (focusGcal) {
+        requestAnimationFrame(() => {
+          dialog.querySelector("#set-gcal-card")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+      }
     }
 
     // ==================== AUTH LIFECYCLE ====================
     function enterAppForUser(userObj) {
       state.user = userObj;
       state.localEntities = loadLocalEvents(userObj.uid);
+      hydrateSavedIcsCalendars();
       rebuildCalendarIndex();
 
       document.getElementById("auth-screen").classList.add("hidden");
@@ -4404,6 +4713,8 @@
       savePrefs(state.prefs);
       state.googleAccessToken = null;
       state.hasGoogleCalendarConnected = false;
+      state.googleCalError = "";
+      state.googleCalHelpOpen = false;
       state.googleCalendars = [];
       state.googleEvents = [];
       if (firebaseAuth?.currentUser) {
@@ -4431,10 +4742,10 @@
     document.getElementById("btn-open-search").addEventListener("click", openSearch);
     document.getElementById("btn-close-search").addEventListener("click", closeSearch);
     document.getElementById("btn-top-sync").addEventListener("click", () => syncPendingToCloud(true));
-    document.getElementById("btn-open-settings").addEventListener("click", openSettingsModal);
+    document.getElementById("btn-open-settings").addEventListener("click", () => openSettingsModal(false));
     document.getElementById("fab-add-event").addEventListener("click", () => openEventEditorModal(null));
     document.getElementById("btn-agenda-add").addEventListener("click", () => openEventEditorModal(null));
-    document.getElementById("btn-agenda-gcal-banner").addEventListener("click", connectGoogleCalendar);
+    document.getElementById("btn-agenda-gcal-banner").addEventListener("click", () => openSettingsModal(true));
 
     // Search inputs
     const searchInput = document.getElementById("search-input");
